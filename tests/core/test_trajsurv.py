@@ -14,6 +14,8 @@ import torch
 from pyhealth.data import Patient
 from pyhealth.datasets import create_sample_dataset, get_dataloader
 from pyhealth.metrics import (
+    CensoringDistribution,
+    competing_risk_brier,
     concordance_index,
     cumulative_dynamic_auc,
     ipcw_brier_score,
@@ -51,6 +53,54 @@ class TestSurvivalMetrics(unittest.TestCase):
         # lifelines scores "higher predicted time is better": pass -risk
         expected = lifelines_ci(duration, -risk, event)
         self.assertAlmostEqual(concordance_index(duration, event, risk), expected)
+
+    def test_concordance_censored_at_event_time_is_comparable(self):
+        # A record censored at the time of an event was still at risk then,
+        # so the pair is comparable (Harrell; lifelines and scikit-survival).
+        self.assertEqual(concordance_index([1, 1], [1, 0], [2.0, 1.0]), 1.0)
+        # Pairs: record 0 with 1-5 (5 concordant), record 2 with 4 and 5
+        # (2 concordant), record 3 with 4 (discordant) and 5 (concordant).
+        # Records 2 and 3 are events at the same time: not comparable.
+        duration, event = [1, 1, 2, 2, 3, 4], [1, 0, 1, 1, 0, 1]
+        risk = [5.0, 1.0, 4.0, 2.0, 3.0, 0.0]
+        self.assertAlmostEqual(concordance_index(duration, event, risk), 8 / 9)
+
+    @unittest.skipUnless(importlib.util.find_spec("lifelines"), "lifelines missing")
+    def test_concordance_tied_times_match_lifelines(self):
+        from lifelines.utils import concordance_index as lifelines_ci
+
+        rng = np.random.default_rng(0)
+        duration = rng.integers(1, 30, size=500).astype(float)  # day-level ties
+        event = rng.random(500) < 0.5
+        risk = -duration + rng.normal(scale=5.0, size=500)
+        expected = lifelines_ci(duration, -risk, event)
+        self.assertAlmostEqual(concordance_index(duration, event, risk), expected)
+
+    def test_ipcw_brier_event_tied_with_censoring(self):
+        # At t=1 one event and one censoring: the event comes first, so the
+        # censoring KM is G(1) = 1 - 1/3, not 1 - 1/4. Record 0 has zero
+        # loss, record 1 is censored before the horizon, and records 2
+        # (event at 2, weight 1/G(2-)) and 3 (at risk, weight 1/G(2)) both
+        # get weight 3/2. scikit-survival's brier_score gives 0.0375.
+        score = ipcw_brier_score([1, 1, 2, 3], [1, 0, 1, 0], [0.0, 0.6, 0.3, 0.9], 2.0)
+        self.assertAlmostEqual(score, 1.5 * (0.3**2 + 0.1**2) / 4)
+
+    def test_ipcw_brier_matches_competing_risk_brier_with_ties(self):
+        rng = np.random.default_rng(1)
+        times = np.ceil(rng.exponential(10.0, size=400))
+        censor = np.ceil(rng.exponential(12.0, size=400))
+        duration = np.minimum(times, censor)
+        event = (times <= censor).astype(int)
+        survival = rng.uniform(size=400)
+        censoring = CensoringDistribution(duration, event)
+        for t in (5.0, 10.0):
+            with self.subTest(t=t):
+                self.assertAlmostEqual(
+                    ipcw_brier_score(duration, event, survival, t),
+                    competing_risk_brier(
+                        duration, event, 1.0 - survival, t, 1, censoring
+                    ),
+                )
 
     def test_brier_and_auc(self):
         duration, event = [1, 3, 4], [1, 0, 1]

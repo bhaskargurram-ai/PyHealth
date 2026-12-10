@@ -37,9 +37,12 @@ def concordance_index(duration, event, risk, chunk_size: int = 2048) -> float:
     """Harrell's concordance index of risk scores.
 
     A pair ``(i, j)`` is comparable when ``i`` had an observed event before
-    ``j``'s time (``duration[i] < duration[j]`` and ``event[i] == 1``). It is
-    concordant when ``risk[i] > risk[j]``; tied risks count one half. Higher
-    risk should mean earlier events.
+    ``j``'s time (``duration[i] < duration[j]`` and ``event[i] == 1``), or
+    when ``j`` was censored at the time of ``i``'s event, since ``j`` was
+    still at risk then (as in lifelines and scikit-survival). Two events at
+    the same time are not comparable. A pair is concordant when
+    ``risk[i] > risk[j]``; tied risks count one half. Higher risk should mean
+    earlier events.
 
     Args:
         duration: Observed times, shape ``[n]``.
@@ -66,25 +69,38 @@ def concordance_index(duration, event, risk, chunk_size: int = 2048) -> float:
     for start in range(0, len(cases), chunk_size):
         rows = cases[start : start + chunk_size]
         later = duration[None, :] > duration[rows, None]
+        tied_censored = (duration[None, :] == duration[rows, None]) & ~event[None, :]
+        pairs = later | tied_censored
         diff = risk[rows, None] - risk[None, :]
-        comparable += int(later.sum())
-        concordant += float(((diff > 0) & later).sum())
-        concordant += 0.5 * float(((diff == 0) & later).sum())
+        comparable += int(pairs.sum())
+        concordant += float(((diff > 0) & pairs).sum())
+        concordant += 0.5 * float(((diff == 0) & pairs).sum())
     return concordant / comparable if comparable else float("nan")
 
 
 def _censoring_survival(duration: np.ndarray, event: np.ndarray):
     """Kaplan-Meier estimate of the censoring survival function ``G``.
 
+    Events tied with a censoring time are taken to come first, so they are
+    not at risk of being censored at that time (the usual reverse
+    Kaplan-Meier, as in scikit-survival and
+    :class:`~pyhealth.metrics.competing_risks.CensoringDistribution`).
+
     Returns a function ``G(t, left)``; with ``left=True`` it gives the left
     limit ``G(t-)``.
     """
     times = np.unique(duration)
-    at_risk = np.array([(duration >= t).sum() for t in times], dtype=float)
+    at_risk = np.array(
+        [((duration > t) | ((duration == t) & ~event)).sum() for t in times],
+        dtype=float,
+    )
     censored = np.array(
         [((duration == t) & ~event).sum() for t in times], dtype=float
     )
-    surv = np.cumprod(1.0 - censored / at_risk)
+    hazard = np.divide(
+        censored, at_risk, out=np.zeros_like(censored), where=at_risk > 0
+    )
+    surv = np.cumprod(1.0 - hazard)
 
     def g(t: np.ndarray, left: bool = False) -> np.ndarray:
         idx = np.searchsorted(times, t, side="left" if left else "right") - 1
